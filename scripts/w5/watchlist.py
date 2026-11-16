@@ -53,6 +53,21 @@ def add(root: Path, code: str, cause: str, view: str, note: str = "", asof: str 
     return {"recorded": True, "code": snap["code"], "asof": snap["asof"], "cause": cause, "view": view, "seq": row.get("seq"), "ledger": ledger.verify()}
 
 
+STATUSES = ("excluded", "premise_failed")
+
+
+def annotate(root: Path, seq: int, status: str, reason: str) -> dict:
+    """既存の行への注記（追記専用。元の行は変えない）。excluded ＝ 集計から外す（テスト・仮記録）。premise_failed ＝ 見立ての前提が成り立たなかった行。
+    集計では、本体と分けて報告する（外れた例として読む）。"""
+    if status not in STATUSES or not reason:
+        raise SystemExit(f"状態は {STATUSES} のどれか。理由が必要")
+    ledger = AppendOnlyLedger(root / "ledger" / "watchlist.jsonl")
+    if not any(r["type"] == "watch_add" and r["seq"] == seq for r in ledger._rows()):
+        raise SystemExit(f"seq={seq} の watch_add が、ない")
+    row = ledger.append_event("watch_annotation", {"add_seq": seq, "status": status, "reason": reason})
+    return {"recorded": True, "add_seq": seq, "status": status, "seq": row.get("seq"), "ledger": ledger.verify()}
+
+
 def score(root: Path) -> dict:
     """採点: 翌営業日始値 → 22・64・127 営業日目の始値の、対象銘柄の平均との差（21・63・126 営業日）。"""
     ledger = AppendOnlyLedger(root / "ledger" / "watchlist.jsonl")
@@ -87,10 +102,19 @@ def score(root: Path) -> dict:
 
 def summary(root: Path) -> dict:
     ledger = AppendOnlyLedger(root / "ledger" / "watchlist.jsonl")
-    allout = [r["payload"] for r in ledger._rows() if r["type"] == "watch_outcome" and r["payload"].get("status") == "scored"]
+    ann = {r["payload"]["add_seq"]: r["payload"]["status"] for r in ledger._rows() if r["type"] == "watch_annotation"}  # 後の行が優先
+    scored = [r["payload"] for r in ledger._rows() if r["type"] == "watch_outcome" and r["payload"].get("status") == "scored"]
+    allout = [o for o in scored if o["add_seq"] not in ann]  # 注記のない行だけが、本体の集計
     out = [o for o in allout if o.get("h", HOLD) == HOLD]
     n_add = sum(r["type"] == "watch_add" for r in ledger._rows())
     res = {"recorded": n_add, "scored": len(out), "by_cause": {}, "by_view": {}}
+    res["annotated"] = {}
+    for st in STATUSES:
+        res["annotated"][st] = {"rows": sorted(k for k, v in ann.items() if v == st)}
+        for h in HORIZONS:
+            x = np.array([o.get("excess", o.get("excess_21d")) for o in scored if ann.get(o["add_seq"]) == st and o.get("h", HOLD) == h], dtype=float)
+            if len(x):
+                res["annotated"][st][f"h{h}"] = {"n": int(len(x)), "mean_excess": round(float(x.mean()), 4), "share_positive": round(float((x > 0).mean()), 2)}
     for key, name in (("cause", "by_cause"), ("view", "by_view")):
         for k in sorted({o[key] for o in out}):
             x = np.array([o["excess_21d"] for o in out if o[key] == k])
@@ -125,7 +149,7 @@ def summary(root: Path) -> dict:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["add", "score", "summary"])
+    ap.add_argument("cmd", choices=["add", "score", "summary", "annotate"])
     ap.add_argument("--root", default="data/jquants")
     ap.add_argument("--code")
     ap.add_argument("--cause")
@@ -135,9 +159,16 @@ if __name__ == "__main__":
     ap.add_argument("--type", default="未分類", help="需給反発 / 業績回復 / 期待修正 / 経営改革")
     ap.add_argument("--check", default="", help="確認時期（例: 2027-02 の 3Q 決算）")
     ap.add_argument("--exit", default="", help="反証条件（何が出たら撤回するか）")
+    ap.add_argument("--seq", type=int, default=None, help="annotate: 注記する watch_add の seq")
+    ap.add_argument("--status", default=None, help="annotate: excluded / premise_failed")
     ap.add_argument("--dossier", default=None, help="deep_dive.py の出力（JSON）。各層の値を、一緒に記録する")
     a = ap.parse_args()
     root = Path(a.root)
+    if a.cmd == "annotate":
+        if a.seq is None or not a.status:
+            sys.exit("--seq --status --note（理由）が必要")
+        print(json.dumps(annotate(root, a.seq, a.status, a.note), ensure_ascii=False, indent=1))
+        sys.exit(0)
     if a.cmd == "add":
         if not (a.code and a.cause and a.view):
             sys.exit("--code --cause --view が必要")

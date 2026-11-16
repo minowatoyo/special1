@@ -124,14 +124,19 @@ def inside_view(root: Path, code: str, asof: pd.Timestamp) -> dict:
     return out
 
 
+def is_avoid(verdict: str) -> bool:
+    """関門が「回避」か。「回避条件なし」は、回避ではない（先頭が「回避」で始まるため、startswith だけでは誤る）。"""
+    return verdict.startswith("回避") and not verdict.startswith("回避条件なし")
+
+
 def disagreements(gate: dict, outside: dict, inside: dict, s2: dict) -> list:
     out = []
     bull_agents = bool(inside["agents"]) and inside["agents"]["group"] == "bullish"
     bear_agents = bool(inside["agents"]) and inside["agents"]["group"] == "bearish"
     lens_long = [k for k, v in inside["lens"].items() if v["decision"] == "LONG"]
-    if gate["verdict"].startswith("回避") and (bull_agents or lens_long):
+    if is_avoid(gate["verdict"]) and (bull_agents or lens_long):
         out.append("関門は「回避」だが、" + ("エージェントは強気" if bull_agents else "") + ("・" if bull_agents and lens_long else "") + ("Lens は LONG" if lens_long else "") + "。関門を優先する")
-    if gate["verdict"].startswith("回避") and s2.get("candidate"):
+    if is_avoid(gate["verdict"]) and s2.get("candidate"):
         out.append("S2 の候補だが、関門は「回避」。買いの日（権利付き最終日の 40 営業日前）までに、極端な動きから 5 営業日以上あくかを見る")
     ch = [c for c in outside["h=21"]["chain"] if c.get("mean") is not None]
     if ch and ch[-1]["mean"] < 0 and (bull_agents or lens_long):
@@ -155,7 +160,7 @@ def layers_of(dossier: dict) -> dict:
     """記録用の、各層の値（後から、層ごとに採点する）。"""
     ch = [c for c in dossier["outside_view"]["h=21"]["chain"] if c.get("mean") is not None]
     iv = dossier["inside_view"]
-    return {"gate": dossier["gate"]["verdict"], "red_flag": dossier["gate"]["verdict"].startswith("回避"), "distress": bool(dossier["gate"]["cautions"]),
+    return {"gate": dossier["gate"]["verdict"], "red_flag": is_avoid(dossier["gate"]["verdict"]), "distress": bool(dossier["gate"]["cautions"]),
             "outside_21d_sign": (None if not ch else "正" if ch[-1]["mean"] > 0 else "負"), "outside_21d_mean": (None if not ch else _r(ch[-1]["mean"])),
             "lens_daily": (iv["lens"].get("daily") or {}).get("decision"), "lens_intraday": (iv["lens"].get("intraday") or {}).get("decision"),
             "agents": (iv["agents"] or {}).get("group"), "s2_candidate": bool(dossier["verified_buy_side"]["s2"].get("candidate")),

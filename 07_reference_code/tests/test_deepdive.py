@@ -99,6 +99,8 @@ def test_deep_dive_end_to_end_and_record_with_layers(tmp_path):
     # 関門に掛からない銘柄: 判定は「回避条件なし」。検証済みの買い材料は、なし。買いの判定は、機械的には出ない
     d2 = dd.main(root, codes[5][:4])
     assert d2["verdict"] == "回避条件なし。検証済みの買い材料: なし" and d2["position_size"]["shares"] > 0 and d2["gate"]["extreme_events_last_5d"] == []
+    assert d2["layers"]["red_flag"] is False                                                                   # 「回避条件なし」は、回避ではない（以前は、真になっていた）
+    assert not dd.is_avoid("回避条件なし") and dd.is_avoid("回避（確認済みの回避条件）") and not dd.is_avoid("買えない（建玉の計算で 0 株）")
     assert len(list((root / "results" / "deep").glob("_obs_*_h21.npz"))) == 1                                   # 観測表は、使い回す
     # 記録: 各層の値が、台帳に入る。日付・銘柄が合わないレポートは、拒む
     r = wl.add(root, codes[0][:4], "不明", "戻らない", typ="需給反発", check="次の決算", exit_="上方修正が出たら撤回", dossier=str(root / d["files"]["json"]))
