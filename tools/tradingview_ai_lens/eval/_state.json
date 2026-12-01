@@ -1,0 +1,13 @@
+{
+  "metrics": [
+    {"id": "pass", "label": "全部合格", "kind": "binary"},
+    {"id": "decision_ok", "label": "判断が規則内", "kind": "binary"},
+    {"id": "math_ok", "label": "機械の計算と矛盾しない", "kind": "binary"},
+    {"id": "levels_ok", "label": "水準が一致", "kind": "binary"},
+    {"id": "conf_ok", "label": "確信度 60 以下", "kind": "binary"},
+    {"id": "copy_ok", "label": "記号の写し", "kind": "binary"},
+    {"id": "fields_ok", "label": "欄がそろう", "kind": "binary"},
+    {"id": "format_strict", "label": "JSON だけ", "kind": "binary"},
+    {"id": "parsed", "label": "JSON が読める", "kind": "binary"}
+  ]
+}

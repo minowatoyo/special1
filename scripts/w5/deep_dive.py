@@ -47,7 +47,7 @@ def _fmt(d):
     return d
 
 
-def obs_for(root: Path, P, iv, fins, mg, h: int, sha: str) -> dict:
+def obs_for(root: Path, P, iv, fins, mg, h: int, sha: str, elig=None) -> dict:
     """基準率の観測表（広い母集団、21 営業日ごとの判断日）。データの指紋ごとに、手元に保存して、使い回す。"""
     d = root / "results" / "deep"
     d.mkdir(parents=True, exist_ok=True)
@@ -55,7 +55,8 @@ def obs_for(root: Path, P, iv, fins, mg, h: int, sha: str) -> dict:
     if f.exists():
         z = np.load(f)
         return {k: z[k] for k in z.files}
-    elig = P.eligible_daily(iv, schema.WIDE_MARKETS, min_history=250, va_min=schema.WIDE_VA_MIN)
+    if elig is None:
+        elig = P.eligible_daily(iv, schema.WIDE_MARKETS, min_history=250, va_min=schema.WIDE_VA_MIN)
     prev = os.environ.get("JQ_EXEC")
     os.environ["JQ_EXEC"] = "open"                                   # 買える日の判定は、修正版（寄り付きの時点の情報だけ）
     try:
@@ -192,34 +193,76 @@ def to_markdown(d: dict) -> str:
     return "\n".join(L)
 
 
-def main(root: Path, code: str, capital: float = 10_000_000, write=True) -> dict:
+def not_common_reason(root: Path, code: str) -> str | None:
+    """内国普通株でない（ETF・REIT・優先株など）なら、理由。上場銘柄表にない・表がないときは、None（止めない）。
+    関門・基準率・建玉の計算は、普通株を前提にしている。"""
+    f = root / "processed" / "listed_master.parquet"
+    if not f.exists():
+        return None
+    m = pd.read_parquet(f, columns=["code", "prod_cat", "valid_from"])
+    m = m[m["code"].astype(str) == code].sort_values("valid_from")
+    if m.empty:
+        return None
+    if not bool(schema.is_domestic_common(m["prod_cat"].iloc[[-1]], [code]).iloc[0]):
+        return f"内国普通株ではない（商品区分 {m['prod_cat'].iloc[-1]}。ETF・REIT・優先株など）。深掘りレポートの対象外"
+    return None
+
+
+def prepare(root: Path) -> dict:
+    """全銘柄に共通の準備（データの読み込み・母集団・基準率の観測表・売り残の表）。複数の銘柄を続けて作るときは、1 回だけ呼ぶ。
+    銘柄ごとの結果は、1 銘柄ずつ作ったときと同じ（同じデータの、同じ計算を使い回すだけ）。"""
     P, iv, fins = fs2.load_panel(root, None)
-    code = sp.norm_code(code)
-    if code not in P.codes:
-        return {"code": code, "error": "価格データにない銘柄コード"}
-    snap = sp.snapshot(root, code, loaded=(P, iv, fins))
-    snap.pop("_detail", None)
-    T, j = len(P.dates) - 1, P.codes.index(code)
-    sha = rs.manifest_sha(root)
+    T = len(P.dates) - 1
     mgf = root / "processed" / "margin_interest.parquet"
     mg = pd.read_parquet(mgf) if mgf.exists() else None
     if mg is not None and (mg.empty or "usable_from" not in mg.columns):
         mg = None
-    wide = P.eligible_daily(iv, schema.WIDE_MARKETS, min_history=extremes.HIST_MIN, va_min=extremes.VA_MIN)
-    ev = deepdive.recent_extremes(P, wide, j)
-    lim_up = bool(P.limit_up[T, j] and np.isfinite(P.adj_close[T, j]) and P.adj_close[T, j] >= P.adj_high[T, j] * (1 - 1e-9))
-    elig_T = P.eligible(iv, schema.WIDE_MARKETS, [T], min_history=250, va_min=schema.WIDE_VA_MIN)[0]
-    codes = atlas.codes_at(P, elig_T, iv, fins, mg, T)
-    outside = {f"h={h}": deepdive.reference_classes(obs_for(root, P, iv, fins, mg, h, sha), codes, j) for h in HS}
+    sha = rs.manifest_sha(root)
+    cache: dict = {}
+    elig_hist = sp._memo(cache, "elig_hist", lambda: P.eligible_daily(iv, schema.WIDE_MARKETS, min_history=250, va_min=schema.WIDE_VA_MIN))
+    elig_T = elig_hist[T]                                            # eligible(..., [T]) と同じ（日次の判定の最終行）
+    ctx = {"P": P, "iv": iv, "fins": fins, "mg": mg, "T": T, "sha": sha, "snap_cache": cache, "elig_T": elig_T,
+           "wide": P.eligible_daily(iv, schema.WIDE_MARKETS, min_history=extremes.HIST_MIN, va_min=extremes.VA_MIN),
+           "codes_at": atlas.codes_at(P, elig_T, iv, fins, mg, T), "va60_T": P.va60()[T],
+           "obs": {h: obs_for(root, P, iv, fins, mg, h, sha, elig=elig_hist) for h in HS},
+           "short_days_T": (exclude.margin_matrices(P, mg, [T])["short_days"][0] if mg is not None else None)}
+    return ctx
+
+
+def position_for(ctx: dict, j: int, capital: float) -> dict:
+    """建玉の計算（最新日の未調整終値、直近 750 営業日ほどの 21 日リターン、売買代金 60 日平均）。"""
+    P, T = ctx["P"], ctx["T"]
     c = P.adj_close[max(T - 771, 0):T + 1, j]
     r21 = c[21:] / c[:-21] - 1.0 if len(c) > 21 else np.array([])
-    va = float(P.va60()[T, j])
-    pos = deepdive.position_size(float(P.raw_close[T, j]), r21, va, capital=capital)
-    sb = {"loan(貸借)": None, "short_balance_class": "unknown"}
+    return deepdive.position_size(float(P.raw_close[T, j]), r21, float(ctx["va60_T"][j]), capital=capital)
+
+
+def main(root: Path, code: str, capital: float = 10_000_000, write=True, ctx: dict | None = None) -> dict:
+    """ctx: prepare(root) の結果。渡さなければ、ここで作る（1 銘柄だけのとき）。"""
+    code = sp.norm_code(code)
+    why = not_common_reason(root, code)
+    if ctx is None:
+        if why:                                                      # 普通株でないなら、重い準備の前に止める
+            return {"code": code, "error": why}
+        ctx = prepare(root)
+    P, iv, fins, mg, T, sha = ctx["P"], ctx["iv"], ctx["fins"], ctx["mg"], ctx["T"], ctx["sha"]
+    if code not in P.codes:
+        return {"code": code, "error": "価格データにない銘柄コード"}
+    if why:
+        return {"code": code, "error": why}
+    snap = sp.snapshot(root, code, loaded=(P, iv, fins), cache=ctx["snap_cache"])
+    snap.pop("_detail", None)
+    j = P.codes.index(code)
+    ev = deepdive.recent_extremes(P, ctx["wide"], j)
+    lim_up = bool(P.limit_up[T, j] and np.isfinite(P.adj_close[T, j]) and P.adj_close[T, j] >= P.adj_high[T, j] * (1 - 1e-9))
+    elig_T = ctx["elig_T"]
+    outside = {f"h={h}": deepdive.reference_classes(ctx["obs"][h], ctx["codes_at"], j) for h in HS}
+    pos = position_for(ctx, j, capital)
+    sb ={"loan(貸借)": None, "short_balance_class": "unknown"}
     cls = events.attr_at(P, iv, np.array([T]), np.array([j]), "margin_class")[0]
     sb["loan(貸借)"] = (None if cls is None else str(cls) == events.LOAN_CLASS)
     if mg is not None:
-        row = exclude.margin_matrices(P, mg, [T])["short_days"][0]
+        row = ctx["short_days_T"]
         m = elig_T & np.isfinite(row)
         if m.sum() >= 30 and np.isfinite(row[j]):
             q1, q2 = np.percentile(row[m], [100 / 3, 200 / 3])
@@ -250,7 +293,25 @@ def main(root: Path, code: str, capital: float = 10_000_000, write=True) -> dict
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default="data/jquants")
-    ap.add_argument("--code", required=True)
-    ap.add_argument("--capital", type=float, default=10_000_000)
+    ap.add_argument("--code", default=None)
+    ap.add_argument("--codes", default=None, help="複数の銘柄（カンマ区切り）。共通の準備を 1 回で済ませる。画面には、銘柄ごとの判定とファイルの場所だけを出す")
+    ap.add_argument("--capital", type=float, default=10_000_000, help="建玉の計算の資金（ペーパートレードは 3000000）")
     a = ap.parse_args()
-    print(json.dumps(main(Path(a.root), a.code, a.capital), ensure_ascii=False, indent=1, default=float))
+    if bool(a.code) == bool(a.codes):
+        sys.exit("--code か --codes の、どちらか 1 つ")
+    if a.code:
+        print(json.dumps(main(Path(a.root), a.code, a.capital), ensure_ascii=False, indent=1, default=float))
+        sys.exit(0)
+    import time
+    t0 = time.perf_counter()
+    ctx = prepare(Path(a.root))
+    t_prep = time.perf_counter() - t0
+    res, per = [], []
+    for c in [x.strip() for x in a.codes.split(",") if x.strip()]:
+        t1 = time.perf_counter()
+        d = main(Path(a.root), c, a.capital, ctx=ctx)
+        per.append(time.perf_counter() - t1)
+        res.append({"code": d["code"], "verdict": d.get("verdict"), "error": d.get("error"), "shares": (d.get("position_size") or {}).get("shares"),
+                    "json": (d.get("files") or {}).get("json")})
+    print(json.dumps({"capital_yen": a.capital, "n": len(res), "seconds": {"prepare": round(t_prep, 1), "per_stock_total": round(sum(per), 1),
+                      "per_stock_max": round(max(per), 1) if per else None}, "results": res}, ensure_ascii=False, indent=1, default=float))

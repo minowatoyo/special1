@@ -58,17 +58,22 @@ class Panel:
     def eligible_daily(self, intervals: pd.DataFrame, markets, min_history: int = MIN_HISTORY, chunk: int = 200, va_min: float | None = None) -> np.ndarray:
         """全営業日の対象銘柄のマスク [日付, 銘柄]（eligible をまとめて、日付を分けて計算）。"""
         out = np.zeros((len(self.dates), len(self.codes)), dtype=bool)
+        pre = (self.va60(), np.cumsum(np.isfinite(self.adj_close), axis=0))  # 全期間の計算は 1 回だけ（区切りごとに計算し直さない）
         for a in range(0, len(self.dates), chunk):
             idx = list(range(a, min(a + chunk, len(self.dates))))
-            out[idx] = self.eligible(intervals, markets, idx, min_history=min_history, va_min=va_min)
+            out[idx] = self.eligible(intervals, markets, idx, min_history=min_history, va_min=va_min, _pre=pre)
         return out
 
-    def eligible(self, intervals: pd.DataFrame, markets, t_idx: list, min_history: int = MIN_HISTORY, va_min: float | None = None) -> np.ndarray:
+    def eligible(self, intervals: pd.DataFrame, markets, t_idx: list, min_history: int = MIN_HISTORY, va_min: float | None = None,
+                 _pre: tuple | None = None) -> np.ndarray:
         """リバランス日ごとの対象銘柄のマスク [len(t_idx), 銘柄]。schema.universe と同じ条件（内国普通株・市場区分・
-        売買代金 60 営業日平均 ≥ 5 億円・履歴）。市場区分と普通株の判定は別々に適用する。"""
-        to = pd.DataFrame(self.turnover).fillna(0.0)
-        va60 = to.rolling(schema.VA_WINDOW, min_periods=schema.VA_WINDOW).mean().to_numpy()
-        hist = np.cumsum(np.isfinite(self.adj_close), axis=0)
+        売買代金 60 営業日平均 ≥ 5 億円・履歴）。市場区分と普通株の判定は別々に適用する。
+        _pre: (va60, 履歴の累積) を計算済みなら渡す（eligible_daily の内部用。結果は同じ）。"""
+        if _pre is None:
+            va60 = self.va60()
+            hist = np.cumsum(np.isfinite(self.adj_close), axis=0)
+        else:
+            va60, hist = _pre
         iv = intervals.copy()
         iv["ok"] = (schema.is_domestic_common(iv["prod_cat"], iv["code"]) & schema.market_in(iv["market"], markets)).to_numpy()
         ci = {c: i for i, c in enumerate(self.codes)}

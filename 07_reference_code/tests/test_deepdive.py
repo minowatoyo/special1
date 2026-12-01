@@ -110,3 +110,40 @@ def test_deep_dive_end_to_end_and_record_with_layers(tmp_path):
     bad = wl.add(root, codes[5][:4], "不明", "戻る", dossier=str(root / d["files"]["json"]))
     assert "error" in bad
     assert dd.main(root, "99999")["error"]
+    # まとめて作る（共通の準備を使い回す）: 1 銘柄ずつ作ったときと、同じ結果
+    ctx = dd.prepare(root)
+    for d_one in (d, d2):
+        d_b = dd.main(root, d_one["code"][:4], write=False, ctx=ctx)
+        assert json.dumps({k: v for k, v in d_b.items() if k != "files"}, sort_keys=True, default=float) == \
+            json.dumps({k: v for k, v in d_one.items() if k != "files"}, sort_keys=True, default=float)
+    assert dd.main(root, "99999", ctx=ctx)["error"]
+    # 資金 300 万円: 損失の予算（1%）が小さくなり、株数は 1,000 万円のときを超えない
+    d3 = dd.main(root, codes[5][:4], capital=3_000_000, write=False, ctx=ctx)
+    assert d3["position_size"]["capital_yen"] == 3_000_000 and d3["position_size"]["shares"] <= d2["position_size"]["shares"]
+
+
+def test_eligible_daily_matches_eligible_per_date():
+    """eligible_daily（全期間の計算を 1 回にした）は、日付ごとの eligible と同じ。"""
+    import schema
+    P, codes, _ = elastic_panel(n_codes=40, seed=3, elastic_share=0.0)
+    iv = intervals_for(codes, P.dates)
+    m = P.eligible_daily(iv, schema.WIDE_MARKETS, min_history=250, va_min=0.0, chunk=50)
+    n = len(P.dates)
+    assert m[n - 1].any() and not m[0].any()
+    for t in (0, 249, 260, n // 2, n - 1):
+        assert (m[t] == P.eligible(iv, schema.WIDE_MARKETS, [t], min_history=250, va_min=0.0)[0]).all()
+
+
+def test_etf_and_non_common_are_excluded(tmp_path):
+    """ETF・REIT・優先株は、深掘りレポートの対象外。上場銘柄表にない・表がないときは、止めない。"""
+    import deep_dive as dd
+    assert dd.not_common_reason(tmp_path, "72030") is None                        # 表がない
+    (tmp_path / "processed").mkdir()
+    m = pd.DataFrame({"code": ["72030", "28540", "28540", "13060", "72031"], "prod_cat": ["011", "011", "014", "014", "011"],
+                      "valid_from": pd.to_datetime(["2020-01-01", "2020-01-01", "2022-01-01", "2020-01-01", "2020-01-01"])})
+    m.to_parquet(tmp_path / "processed" / "listed_master.parquet")
+    assert dd.not_common_reason(tmp_path, "72030") is None                        # 普通株
+    assert "対象外" in dd.not_common_reason(tmp_path, "28540")                    # 最新の区分（014＝ETF）で判定
+    assert "対象外" in dd.not_common_reason(tmp_path, "13060")
+    assert "対象外" in dd.not_common_reason(tmp_path, "72031")                    # 末尾が 0 でない（優先株等）
+    assert dd.not_common_reason(tmp_path, "99990") is None                        # 表にない

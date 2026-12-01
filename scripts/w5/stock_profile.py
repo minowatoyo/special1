@@ -59,14 +59,24 @@ def disclosures(fins: pd.DataFrame, code: str, dates: pd.DatetimeIndex, n_days: 
     return out
 
 
-def snapshot(root: Path, code: str, asof: str | None = None, loaded: tuple | None = None) -> dict:
+def _memo(cache: dict | None, key: str, fn):
+    """全銘柄に共通の計算を、cache に保持して使い回す（cache が None なら、毎回計算する）。"""
+    if cache is None:
+        return fn()
+    if key not in cache:
+        cache[key] = fn()
+    return cache[key]
+
+
+def snapshot(root: Path, code: str, asof: str | None = None, loaded: tuple | None = None, cache: dict | None = None) -> dict:
+    """cache: 同じ loaded（同じデータ）で、複数の銘柄を続けて調べるときに渡す空の dict。共通の計算（母集団・弾力性・財務スコア）を、1 回で済ませる。"""
     P, iv, fins = loaded or fs2.load_panel(root, asof)
     code = norm_code(code)
     if code not in P.codes:
         return {"code": code, "error": "価格データにない銘柄コード"}
     j_all = P.codes.index(code)
-    elig_hist = P.eligible_daily(iv, schema.WIDE_MARKETS, min_history=250, va_min=schema.WIDE_VA_MIN)
-    floor = P.eligible_daily(iv, schema.WIDE_MARKETS, min_history=250, va_min=FLOOR_VA)
+    elig_hist = _memo(cache, "elig_hist", lambda: P.eligible_daily(iv, schema.WIDE_MARKETS, min_history=250, va_min=schema.WIDE_VA_MIN))
+    floor = _memo(cache, "floor", lambda: P.eligible_daily(iv, schema.WIDE_MARKETS, min_history=250, va_min=FLOOR_VA))
     s = len(P.dates) - 1
     attrs = iv[(iv["code"].astype(str) == code) & (iv["valid_to"] >= P.dates[s]) & (iv["valid_from"] <= P.dates[s])]
     meta = {"name": str(attrs["name"].iloc[0]) if len(attrs) and "name" in attrs.columns else None, "market": str(attrs["market"].iloc[0]) if len(attrs) else None,
@@ -76,7 +86,7 @@ def snapshot(root: Path, code: str, asof: str | None = None, loaded: tuple | Non
     if not (elig_hist | floor)[:, j_all].any():
         out["note"] = "流動性（売買代金 60 日平均 2,000 万円）・履歴の条件を、一度も満たしていない。弾力性は計算しない"
         return out
-    B = elastic.build(P, elig_hist, floor)
+    B = _memo(cache, "elastic", lambda: elastic.build(P, elig_hist, floor))
     jj = int(np.flatnonzero(B["cols"] == j_all)[0])
     Q, ev, sc = B["Q"], B["ev"], B["scores"]
     ts = np.flatnonzero(ev[:, jj])
@@ -96,13 +106,13 @@ def snapshot(root: Path, code: str, asof: str | None = None, loaded: tuple | Non
         m21 = B["elig_hist"][s] & np.isfinite(r21)
         ex21 = _r(r21[jj] - r21[m21].mean()) if m21.any() else None
     hi252 = np.nanmax(Q.adj_high[max(s - 251, 0):s + 1, jj]) if np.isfinite(Q.adj_high[max(s - 251, 0):s + 1, jj]).any() else np.nan
-    sig = elastic.sigma_daily(c)[s, jj]
+    sig = _memo(cache, "sigma_daily", lambda: elastic.sigma_daily(c))[s, jj]
     out["current"] = {"excess_5d": _r(B["ex5"][s, jj]), "excess_21d": ex21, "from_52w_high": _r(c[s, jj] / hi252 - 1) if np.isfinite(hi252) else None,
                       "drop_event_today": bool(ev[s, jj]), "drop_threshold_5d": _r(-max(elastic.Z * sig * np.sqrt(5), elastic.FLOOR)) if np.isfinite(sig) else None}
-    D = fscore.daily(P, fins)
+    D = _memo(cache, "fscore_daily", lambda: fscore.daily(P, fins))
     by_row = D["book_yield"][s]
     mfl = floor[s] & np.isfinite(by_row)
-    at = fscore.annual_table(P, fins)
+    at = _memo(cache, "fscore_annual", lambda: fscore.annual_table(P, fins))
     last = at[at["j"] == j_all].sort_values("t").tail(1) if len(at) else at
     out["fundamentals"] = {"F": _r(D["F"][s, j_all], 3), "F_class": (None if not np.isfinite(D["F"][s, j_all]) else "高" if D["F"][s, j_all] >= fscore.F_HIGH else "低" if D["F"][s, j_all] <= fscore.F_LOW else "中"),
                            "signals": {k: (None if not np.isfinite(last[k].iloc[0]) else bool(last[k].iloc[0])) for k in fscore.SIGNALS} if len(last) else {},

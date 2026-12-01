@@ -28,13 +28,16 @@ from forecastlib.ledger import AppendOnlyLedger  # noqa: E402
 
 HORIZONS = (1, 5, 21)
 MIN_LONG = 30
+MIN_SHORT = 30
+CONF_CAP = 60                                                              # プロンプトの「確信度は 60 以下」。超えた出力は、直さず、フラグを付けて記録する
+DECISIONS = ("LONG", "SHORT", "WAIT", "SKIP")                        # SHORT は、記録して採点するだけ（売買はしない。2026-11-19 追加）
 JST = timezone(timedelta(hours=9))
 
 
 def jq_code(symbol: str) -> str | None:
-    """TradingView の銘柄（TSE:7203、TSE:285A など）→ J-Quants のコード（72030、285A0）。日本株でなければ None。"""
+    """TradingView の銘柄（TSE:7203、TSE:285A、遅延版の TSE_DLY:7203 など）→ J-Quants のコード（72030、285A0）。日本株でなければ None。"""
     s = str(symbol).strip().upper()
-    m = re.match(r"^(?:TSE|JPX|TOKYO)[:/]([0-9][0-9A-Z]{3})(?:\.T)?$", s)
+    m = re.match(r"^(?:TSE|TSE_DLY|JPX|TOKYO)[:/]([0-9][0-9A-Z]{3})(?:\.T)?$", s)
     if m:
         return m.group(1) + "0"
     m = re.match(r"^([0-9][0-9A-Z]{3})\.T$", s)
@@ -87,8 +90,10 @@ def add(root: Path, kind: str, text: str) -> dict:
         if "decision" not in d or "symbol" not in d:
             return {"error": "AI の出力に、symbol・decision がない"}
         payload = {"key": key_of(d), "symbol": d.get("symbol"), "timeframe": str(d.get("timeframe")), "time": d.get("packet_time"), "decision": str(d.get("decision")).upper(),
-                   "confidence": _num(d.get("confidence")), "entry": _num(d.get("entry")), "stop": _num(d.get("stop")), "target_1": _num(d.get("target_1")), "target_2": _num(d.get("target_2")),
-                   "check": d.get("verified_context_check")}
+                   "confidence": _num(d.get("confidence")), "confidence_over_cap": (_num(d.get("confidence")) or 0) > CONF_CAP, "entry": _num(d.get("entry")), "stop": _num(d.get("stop")), "target_1": _num(d.get("target_1")), "target_2": _num(d.get("target_2")),
+                   "check": d.get("verified_context_check"), "model": d.get("model"), "source": d.get("source")}
+        if payload["decision"] not in DECISIONS:
+            return {"error": f"decision は {DECISIONS} のどれか"}
     payload["kind"] = kind
     payload["jq_code"] = jq_code(payload["symbol"])
     if any(r["type"] == "lens_" + kind and r["payload"]["key"] == payload["key"] for r in ledger._rows()):
@@ -99,6 +104,11 @@ def add(root: Path, kind: str, text: str) -> dict:
     return {"status": "recorded", "kind": kind, "key": payload["key"], "scorable_with_jquants": payload["jq_code"] is not None, "timeframe_class": tf_class(payload["timeframe"]), "ledger": ledger.verify()}
 
 
+def before_open(utc: str, day: str) -> bool:
+    """台帳に書いた時刻（UTC）が、day の始値（9 時 JST ＝ 0 時 UTC）より前か。"""
+    return bool(utc < f"{day}T00:00:00Z")
+
+
 def _merged(rows: list) -> dict:
     out = {}
     for r in rows:
@@ -106,6 +116,7 @@ def _merged(rows: list) -> dict:
             p = r["payload"]
             m = out.setdefault(p["key"], {"key": p["key"]})
             m[p["kind"]] = p
+            m[p["kind"] + "_utc"] = r.get("utc")
     return out
 
 
@@ -123,6 +134,8 @@ def _outcome(P, elig_cache, ci, m) -> dict | None:
     if t not in elig_cache:
         elig_cache[t] = P.eligible(m["_iv"], schema.WIDE_MARKETS, [t], min_history=250, va_min=schema.WIDE_VA_MIN)[0]
     res = {"status": "scored", "signal_trading_day": str(P.dates[t].date()), "buy_day": str(P.dates[t + 1].date()), "returns": {}}
+    su = m.get("signal_utc")                                            # 意見の記録が、買いの日の始値（9 時 JST ＝ 0 時 UTC）より前か（2026-11-19 追加）
+    res["recorded_before_buy_open"] = None if not su else before_open(su, res["buy_day"])
     for h in HORIZONS:
         if t + 1 + h >= len(P.dates):
             continue
@@ -136,17 +149,20 @@ def _outcome(P, elig_cache, ci, m) -> dict | None:
         res["same_day_close_vs_packet_price"] = round(float(P.raw_close[t, j] / entry - 1.0), 5)
     ratio = P.adj_close[t, j] / P.raw_close[t, j] if P.raw_close[t, j] > 0 else np.nan
     src = {k: (sg or {}).get(k) or ((pk or {}).get("trade") or {}).get(k) for k in ("stop", "target_1", "target_2")}
-    side = ((pk or {}).get("trade") or {}).get("side") or ("LONG" if (sg or {}).get("decision") == "LONG" else None)
-    if side == "LONG" and src["stop"] and src["target_1"] and np.isfinite(ratio) and t + 1 + 21 < len(P.dates):
+    dec = (sg or {}).get("decision")
+    side = dec if dec in ("LONG", "SHORT") else ((pk or {}).get("trade") or {}).get("side")
+    if side in ("LONG", "SHORT") and src["stop"] and src["target_1"] and np.isfinite(ratio) and t + 1 + 21 < len(P.dates):
         stop, t1, t2 = (src[k] * ratio if src[k] else None for k in ("stop", "target_1", "target_2"))
+        sgn = 1.0 if side == "LONG" else -1.0                          # SHORT は、上下を逆にして同じ判定（損切りは上、利確は下）
         result, day = "none", None
         for k in range(1, 22):
             o, hi, lo = P.adj_open[t + k, j], P.adj_high[t + k, j], P.adj_low[t + k, j]
             if not np.isfinite(hi):
                 continue
-            hit_stop = lo <= stop or o <= stop
-            hit_t1 = hi >= t1 or o >= t1
-            hit_t2 = t2 is not None and (hi >= t2 or o >= t2)
+            adverse, favor = (lo, hi) if side == "LONG" else (hi, lo)
+            hit_stop = sgn * adverse <= sgn * stop or sgn * o <= sgn * stop
+            hit_t1 = sgn * favor >= sgn * t1 or sgn * o >= sgn * t1
+            hit_t2 = t2 is not None and (sgn * favor >= sgn * t2 or sgn * o >= sgn * t2)
             if hit_stop and (hit_t1 or hit_t2):
                 result, day = "ambiguous(stop_first)", k
             elif hit_stop:
@@ -157,7 +173,7 @@ def _outcome(P, elig_cache, ci, m) -> dict | None:
                 result, day = "target_1", k
             if day:
                 break
-        res["indicator_trade_21d"] = {"result": result, "day": day}
+        res["indicator_trade_21d"] = {"result": result, "day": day, "side": side}
     return res
 
 
@@ -194,13 +210,14 @@ def score(root: Path) -> dict:
 def summary(root: Path) -> dict:
     ledger = AppendOnlyLedger(root / "ledger" / "lens.jsonl")
     rows = ledger._rows()
-    outs = [r["payload"] for r in rows if r["type"] == "lens_outcome" and r["payload"].get("status") == "scored"]
+    outs_all = [r["payload"] for r in rows if r["type"] == "lens_outcome" and r["payload"].get("status") == "scored"]
+    outs = [o for o in outs_all if o.get("recorded_before_buy_open") is not False]   # 買いの日の始値より後に記録した意見は、数えない
     merged = _merged(rows)
     res = {"packets": sum(1 for r in rows if r["type"] == "lens_packet"), "signals": sum(1 for r in rows if r["type"] == "lens_signal"),
-           "scored": len(outs), "unscorable": sum(1 for r in rows if r["type"] == "lens_outcome" and r["payload"].get("status") == "unscorable"), "groups": {}}
+           "scored": len(outs), "late_excluded": len(outs_all) - len(outs), "unscorable": sum(1 for r in rows if r["type"] == "lens_outcome" and r["payload"].get("status") == "unscorable"), "groups": {}}
     for cls in ("daily", "intraday"):
         g = {}
-        for dec in ("LONG", "WAIT", "SKIP"):
+        for dec in DECISIONS:
             sel = [o for o in outs if o.get("timeframe_class") == cls and o.get("decision") == dec]
             if not sel:
                 continue
@@ -220,6 +237,12 @@ def summary(root: Path) -> dict:
             nn = np.array([o["returns"]["21"]["excess"] for o in non if "21" in o["returns"]], dtype=float)
             g["LONG_minus_nonLONG_21d"] = round(float(lg.mean() - nn.mean()), 4) if len(lg) and len(nn) else None
             g["conclusion"] = f"LONG が {len(lg)} 件。{MIN_LONG} 件たまるまで、結論を出さない" if len(lg) < MIN_LONG else "LONG が 30 件以上（それでも、標本は小さい）。事前の基準で判断する"
+        if "SHORT" in g:                                                 # SHORT の優位性 ＝ 21 日の超過が負で、非 SHORT（WAIT・SKIP）より小さい
+            non = [o for o in outs if o.get("timeframe_class") == cls and o.get("decision") in ("WAIT", "SKIP")]
+            sh = np.array([o["returns"]["21"]["excess"] for o in outs if o.get("timeframe_class") == cls and o.get("decision") == "SHORT" and "21" in o["returns"]], dtype=float)
+            nn = np.array([o["returns"]["21"]["excess"] for o in non if "21" in o["returns"]], dtype=float)
+            g["SHORT_minus_nonSHORT_21d"] = round(float(sh.mean() - nn.mean()), 4) if len(sh) and len(nn) else None
+            g["SHORT_conclusion"] = f"SHORT が {len(sh)} 件。{MIN_SHORT} 件たまるまで、結論を出さない" if len(sh) < MIN_SHORT else "SHORT が 30 件以上（それでも、標本は小さい）。事前の基準で判断する"
         res["groups"][cls] = g
     res["ledger"] = ledger.verify()
     return res

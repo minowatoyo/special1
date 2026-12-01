@@ -12,3 +12,9 @@ tools/tradingagents_bridge/out/
 
 # TradingAgents: 今日の抽出の一覧（手元のデータ）
 tools/tradingagents_bridge/today.txt
+
+# tradingview-mcp (pinned c05b8f5; see tools/tradingview_mcp/REVIEW.md)
+tools/tradingview_mcp/vendor/
+
+# Claude Code の個人の設定（許可の規則）
+.claude/settings.local.json

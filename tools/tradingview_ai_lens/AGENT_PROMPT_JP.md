@@ -1,6 +1,7 @@
 # エージェント用プロンプト（日本株の現物・買いのみ向け）
 
 元: `AGENT_PROMPT_ORIGINAL.md`（暗号資産の無期限・買いと売り）。**このリポジトリの検証結果**（`docs/final_report.md`・`docs/w5_protocol.md`）を、判断の前提に入れた。
+**範囲: 日足・買い（LONG）のみ用。SHORT 判定は SKIP になる。15 分足・SHORT を記録する自動の運用は `AGENT_PROMPT_JP_15M.md`（両者は、SHORT の扱いが逆。混ぜて使わない）。**
 使い方: 下のブロックを、Claude のシステムプロンプトにコピーし、`[ ]` の値を、自分の条件に直す。パケット（JSON）は、画面のプレビューからコピーして貼るか、Webhook の `packets/latest.json` を読ませる。
 
 ```

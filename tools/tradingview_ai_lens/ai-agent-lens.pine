@@ -367,13 +367,18 @@ f_packet() =>
 
 bool wantPacket = packetMode == "Every bar close" or (packetMode == "Setups and trade updates" and eventStr != "BAR_CLOSE")
 string packet = f_packet()
+// [special1 の手元の変更 2026-11-19] 確定した足のパケットを保持する。作りかけの足（リアルタイム）の値は、確定するまで使わない。
+// 確認用のラベルには、この「最後に確定した足」のパケットを出す（外部から読むときに、確定前の値を読まないため）。
+var string confirmedPacket = na
+if barstate.isconfirmed
+    confirmedPacket := packet
 if barstate.islast and (wantPacket or showPreview)
     if wantPacket
         alert(packet, alert.freq_once_per_bar_close)
     if showPreview
         var label prev = na
         label.delete(prev)
-        prev := label.new(bar_index + 14, close, packet, style = label.style_label_left, color = color.new(C_HEAD, 0), textcolor = C_TEXT, size = size.tiny, textalign = text.align_left)
+        prev := label.new(bar_index + 14, close, na(confirmedPacket) ? "LENS_WAITING_FOR_CONFIRMED_BAR" : confirmedPacket, style = label.style_label_left, color = color.new(C_HEAD, 0), textcolor = C_TEXT, size = size.tiny, textalign = text.align_left)
 
 // Static alerts for people who only want notifications (no JSON)
 alertcondition(openedLong, "AI Lens: LONG setup", "AI Agent Lens: LONG setup on {{ticker}} ({{interval}}) at {{close}}")
