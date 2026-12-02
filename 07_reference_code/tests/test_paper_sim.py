@@ -129,5 +129,6 @@ def test_simulation_end_to_end(tmp_path, monkeypatch):
 
 def test_start_is_the_same_for_all_five_accounts():
     """2026-12-02 の訂正: 5 つの口座（AI・無作為・機械・配当・TOPIX）の開始は、2026-12-03 の始値。開始前のデータだけなら、TOPIX も計算しない。"""
+    import paper_sim as ps
     assert ps.START == "2026-12-03"
     assert ps.ai_state.__defaults__[-1] == ps.START                      # AI 裁量の現金・保有の計算も、同じ開始日
