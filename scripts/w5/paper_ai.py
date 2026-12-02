@@ -27,6 +27,7 @@ MAX_POSITION_YEN = 300_000
 LOT = 100
 ACTIONS = ("買い", "見送り", "売り")
 REASON_MAX = 300
+MEMO_MAX = 600          # 検討のメモ（台帳に残す長さ。全文は raw に残る）。形の検証の対象にしない
 
 
 def ledger_path(root: Path, trial: bool) -> Path:
@@ -75,13 +76,15 @@ def build_prompt(asof: str, md_files: list, holdings: dict, cash: int, first_exe
 
 ## 出力（これだけ。前置き・後書きなし）
 全銘柄について、次の JSON の配列を、コードブロックなしで出す。
-[{{"code":"14170","action":"買い"|"見送り"|"売り","shares":整数（見送りは 0）,"exec_date":"YYYY-MM-DD"（見送りは null）,"exit_condition":"撤退の条件（価格または日付。見送りは null）","reason":"理由の抜粋（120 字以内）"}}, ...]
+[{{"code":"14170","action":"買い"|"見送り"|"売り","shares":整数（見送りは 0）,"exec_date":"YYYY-MM-DD"（見送りは null）,"exit_condition":"撤退の条件（価格または日付。見送りは null）","reason":"理由の抜粋（120 字以内）","memo":"検討のメモ（400 字以内）"}}, ...]
+- memo（検討のメモ）は、後から判断を読み返すための記録。根拠、懸念、ほかの銘柄との比べ方、買うなら撤退の考え方、見送りなら何があれば買うか、を書く。採点には使わない。
 - 「買い」の株数 ×（建玉の計算の価格）は、{MAX_POSITION_YEN:,} 円以下。買いの合計額は、今の現金以下。
 - 「売り」は、保有銘柄だけ。株数は、保有株数以下。
 - 形が守れない場合は、守れない理由を、reason に書く。
 """
 
 
+LOG_DIR = ROOT / "work" / "paper_logs"         # 人が読むログ（data/ の外・.gitignore。Claude Code からも読める。J-Quants の価格は書かない）
 WORK_DIR = ROOT / "work" / "paper_inputs"       # data/ の外（.gitignore）。サブエージェントが読める場所（Read(./data/**) は拒否のまま）
 
 
@@ -143,7 +146,7 @@ def validate(rows: list, dossiers: dict, asof: str, holdings: dict, cash: int) -
             sh, _ = 0, err.append("株数が整数でない")
         ex = r.get("exec_date")
         norm = {"code": code, "action": act, "shares": sh, "exec_date": ex, "exit_condition": r.get("exit_condition"),
-                "reason": str(r.get("reason") or "")[:REASON_MAX]}
+                "reason": str(r.get("reason") or "")[:REASON_MAX], "memo": str(r.get("memo") or "")[:MEMO_MAX]}
         if code in seen:
             err.append("同じ銘柄の行が、2 つ以上")
         seen.add(code)
@@ -179,6 +182,22 @@ def validate(rows: list, dossiers: dict, asof: str, holdings: dict, cash: int) -
     return out
 
 
+def write_log(path: Path, asof: str, model: str, checked: list, raw_rel: str) -> Path:
+    """人が読める判断のログ（銘柄ごとの判断・株数・実行日・撤退の条件・理由・検討のメモ）。メモは、モデルが書いた説明で、内部の過程と同じとは限らない。"""
+    lines = [f"# AI 裁量の判断のログ（基準日 {asof}、{model}）", "",
+             "メモは、モデルが書いた説明。判断を実際に決めた内部の過程と、同じとは限らない（後付けの理屈になりうる）。採点には使わない。",
+             f"出力の全文: `{raw_rel}`", ""]
+    for norm, err in checked:
+        head = f"## {norm['code']}  {norm['action']}" + (f"  {norm['shares']} 株  実行 {norm['exec_date']}" if norm["action"] in ("買い", "売り") else "")
+        lines += [head + ("" if not err else f"  （無効: {'、'.join(err)}）"), ""]
+        if norm.get("exit_condition"):
+            lines.append(f"- 撤退の条件: {norm['exit_condition']}")
+        lines += [f"- 理由: {norm['reason']}", f"- 検討のメモ: {norm.get('memo') or '（なし）'}", ""]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+
 def record(root: Path, output: Path, model: str, trial: bool = False, holdings: dict | None = None, cash: int | None = None, cost: dict | None = None) -> dict:
     holdings = holdings or {}
     cash = CAPITAL if cash is None else int(cash)
@@ -204,6 +223,7 @@ def record(root: Path, output: Path, model: str, trial: bool = False, holdings: 
         n_invalid = None
     else:
         checked = validate(rows, dossiers, asof, holdings, cash)
+        write_log((root / "results" / "paper_trial" / "log" if trial else LOG_DIR) / f"{asof}_ai.md", asof, model, checked, base["raw_path"])   # 試運転は、試運転の置き場所
         for norm, err in checked:
             led.append_event("paper_decision", {**base, **norm, "report_sha256": rsha.get(norm["code"]), "valid": not err, "errors": err})
             n_valid += not err

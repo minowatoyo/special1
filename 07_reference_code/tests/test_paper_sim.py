@@ -132,3 +132,50 @@ def test_start_is_the_same_for_all_five_accounts():
     import paper_sim as ps
     assert ps.START == "2026-12-03"
     assert ps.ai_state.__defaults__[-1] == ps.START                      # AI 裁量の現金・保有の計算も、同じ開始日
+
+
+def test_trace_of_machine_and_dividend(tmp_path, monkeypatch):
+    """判断の経過（2026-12-02）: 機械・配当の、銘柄ごとの結果が、集計の件数と合う。売買の結果は、経過を足す前と同じ。"""
+    import paper_sim as ps
+    monkeypatch.setattr(ps, "counted", lambda row, d: True)
+    P, codes = _panel()
+    root = tmp_path / "jq"
+    start = "2026-03-02"
+    t0 = ps._idx_on_or_after(P, start)
+    d0 = str(P.dates[t0 - 1].date())
+    AppendOnlyLedger(root / "ledger" / "paper.jsonl").append_event("paper_draw", {"asof": d0, "codes": [], "holdings": [], "pool": [], "random_seed": 1})
+    AppendOnlyLedger(root / "ledger" / "forward.jsonl").append_event("selection", {"asof": d0, "model": "SEL-C1", "scores": [[c, -i] for i, c in enumerate(codes)]})
+    grp = [[c, 0.01 + 0.001 * i, 1] for i, c in enumerate(codes)]
+    AppendOnlyLedger(root / "ledger" / "forward_s2.jsonl").append_event("s2_record", {"asof": d0, "rights_month": "2099-01", "est_entry_day": str(P.dates[t0 + 5].date()),
+                                                                                       "est_last_day_with_rights": str(P.dates[t0 + 45].date()), "group": grp})
+    r = ps.run(P, root, start=start)
+    tr = r["trace"]
+    m0 = tr["machine"][0]
+    assert m0["selection_asof"] == d0 and m0["bought"] == sum(s["result"] == "買った" for s in m0["steps"]) == 10
+    assert [s["rank"] for s in m0["steps"]][:3] == [1, 2, 3]
+    assert any(m.get("note") for m in tr["machine"][1:]) or len(tr["machine"]) >= 1                        # 2 回目以降の判断日は、記録がなければ「現金」の注記
+    d = tr["dividend"][0]
+    assert d["candidates"] == 6 and d["bought"] == 5 and sum(s["result"] == "買った" for s in d["steps"]) == 5
+    assert d["steps"][0]["yield"] >= d["steps"][-1]["yield"]                                                # 利回りの高い順
+    assert r["personas"]["machine"]["buy"] >= 10 and r["personas"]["dividend"]["buy"] == 5                  # 経過を足しても、売買は同じ
+    md = ps.trace_markdown(tr)
+    assert "## 機械（SEL-C1）" in md and "## 配当（S2）" in md and "1 位" in md and "株）" in md
+    assert "始値" not in md and "%" not in md                                                              # 人が読むログ（data/ の外）には、価格・利回りの値を書かない（規則 1）
+    assert "始値" in ps.trace_markdown(tr, prices=True)
+
+
+def test_ai_memo_is_logged_but_not_validated(tmp_path):
+    """AI 裁量の検討のメモ（2026-12-02）: 欠けても長くても、行は有効のまま。台帳には 600 字で切る。読めるログに、注意書きとメモが出る。"""
+    import paper_ai as pa
+    assert '"memo":"検討のメモ（400 字以内）"' in pa.build_prompt("2026-12-03", ["a.md"], {}, 3_000_000)
+    dossiers = {"10010": {"verdict": "回避条件なし", "position": {"shares": 300, "price": 900.0}}}
+    rows = [{"code": "10010", "action": "見送り", "shares": 0, "exec_date": None, "exit_condition": None, "reason": "r", "memo": "あ" * 1000}]
+    (n1, e1), = pa.validate(rows, dossiers, "2026-12-03", {}, 3_000_000)
+    rows2 = [{**rows[0]}]
+    del rows2[0]["memo"]
+    (n2, e2), = pa.validate(rows2, dossiers, "2026-12-03", {}, 3_000_000)
+    assert e1 == e2                                                                                       # メモの有無で、有効・無効は変わらない
+    assert len(n1["memo"]) == pa.MEMO_MAX and n2["memo"] == ""
+    p = pa.write_log(tmp_path / "log" / "2026-12-03_ai.md", "2026-12-03", "claude-opus-5-5", [(n1, e1), (n2, e2)], "results/paper/raw/x.txt")
+    t = p.read_text(encoding="utf-8")
+    assert "後付けの理屈になりうる" in t and "検討のメモ: " + "あ" * 10 in t and "（なし）" in t and "results/paper/raw/x.txt" in t

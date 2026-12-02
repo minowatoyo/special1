@@ -21,3 +21,6 @@ tools/tradingview_mcp/vendor/
 
 # AI 裁量の入力の作業用コピー（集計だけの文書。記録のあとに消す）
 work/paper_inputs/
+
+# 人が読む売買のログ（data/ の外。外に送らない）
+work/paper_logs/

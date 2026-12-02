@@ -135,6 +135,16 @@ class Book:
         return v
 
 
+def _try_buy(book: "Book", P, ci, t: int, code: str, shares: int, tag=None) -> str:
+    """買って、結果の言葉を返す（判断の経過の記録用）。"""
+    nf, nc = book.n["no_fill"], book.n["no_cash"]
+    if book.buy(P, ci, t, code, shares, tag=tag):
+        return "買った"
+    if book.n["no_cash"] > nc:
+        return "現金不足"
+    return "約定しない（ストップ高で寄った・始値なし）" if book.n["no_fill"] > nf else "買えない"
+
+
 def _idx_on_or_after(P, date: str) -> int | None:
     k = int(np.searchsorted(P.dates.values, pd.Timestamp(date).to_datetime64(), side="left"))
     return k if k < len(P.dates) else None
@@ -185,11 +195,13 @@ def run(P, root: Path, trial: bool = False, start: str = START, upto: int | None
     # 機械: 21 営業日ごとの判断日（開始日の前営業日の引け後が最初）
     sel = [r["payload"] for r in _rows(root / "ledger" / "forward.jsonl") if r["type"] == "selection" and r["payload"].get("model") == "SEL-C1"]
     m_log = []
+    trace = {"machine": [], "dividend": []}
     for td in range(t0 - 1, T, MACHINE["every"]):
         sched.setdefault(td + 1, []).append(("machine_sell", None))
         ok = [s for s in sel if pd.Timestamp(s["asof"]) <= P.dates[td] and pd.Timestamp(s["asof"]) >= P.dates[max(td - MACHINE["max_stale_days"], 0)]]
         if not ok:
             m_log.append({"decision": str(P.dates[td].date()), "status": "no_selection"})
+            trace["machine"].append({"decision": str(P.dates[td].date()), "selection_asof": None, "bought": 0, "steps": [], "note": "判断日の前 5 営業日以内に、前向きの記録がない → この窓は現金"})
             continue
         s = max(ok, key=lambda x: x["asof"])
         order = [c for c, _ in sorted(s["scores"], key=lambda x: -x[1])][:MACHINE["top"]]
@@ -207,6 +219,7 @@ def run(P, root: Path, trial: bool = False, start: str = START, upto: int | None
         ok = [r for r in recs if pd.Timestamp(r["asof"]) < P.dates[e]]
         if not ok:
             d_log.append({"rights_month": ym, "status": "no_forward_record"})
+            trace["dividend"].append({"rights_month": ym, "bought": 0, "steps": [], "note": "買いの日より前の、前向きの記録がない"})
             continue
         r = ok[-1]
         i = mpos.get(ym)
@@ -238,18 +251,25 @@ def run(P, root: Path, trial: bool = False, start: str = START, upto: int | None
                         pending_sells[("machine", code)] = None
             elif kind == "machine_buy":
                 got = 0
-                for code in x["order"]:
+                steps = []
+                for rank, code in enumerate(x["order"], 1):
                     if got >= MACHINE["max_names"]:
-                        break
+                        steps.append({"rank": rank, "code": code, "result": "上限の銘柄数に達した（見ていない）"})
+                        continue
                     j = ci.get(code)
                     if j is None:
+                        steps.append({"rank": rank, "code": code, "result": "価格の表にない"})
                         continue
                     sh = position_at(P, va60, x["td"], j).get("shares", 0)
                     if sh < LOT:
                         books["machine"].n["unaffordable"] += 1
+                        steps.append({"rank": rank, "code": code, "result": "100 株が予算を超える（建玉の計算で 0 株）"})
                         continue
-                    got += books["machine"].buy(P, ci, t, code, sh, tag=x["sel_asof"])
+                    res_ = _try_buy(books["machine"], P, ci, t, code, sh, tag=x["sel_asof"])
+                    got += res_ == "買った"
+                    steps.append({"rank": rank, "code": code, "result": res_, "shares": sh, "open": float(P.raw_open[t, j]) if np.isfinite(P.raw_open[t, j]) else None})
                 m_log.append({"decision": str(P.dates[x["td"]].date()), "bought": got})
+                trace["machine"].append({"decision": str(P.dates[x["td"]].date()), "exec": str(P.dates[t].date()), "selection_asof": x["sel_asof"], "bought": got, "steps": steps})
         for kind, x in sched.get(t, []):
             if kind == "ai":
                 b = books["ai"]
@@ -287,23 +307,37 @@ def run(P, root: Path, trial: bool = False, start: str = START, upto: int | None
                 cand = sorted([(y, c) for (c, y, tr), q in zip(g, rk) if q >= 1 - DIVIDEND["top_share"] and tr == DIVIDEND["tier"]], reverse=True)
                 budget = DIVIDEND["window_share"] * bk.value(P, ci, t - 1)
                 got = spent = 0
-                for _, code in cand:
+                steps = []
+                for y, code in cand:
+                    st_ = {"code": code, "yield": round(float(y), 4)}
                     if got >= DIVIDEND["max_names"]:
-                        break
+                        steps.append({**st_, "result": "上限の銘柄数に達した（見ていない）"})
+                        continue
                     j = ci.get(code)
-                    if j is None or bk.held(code):
+                    if j is None:
+                        steps.append({**st_, "result": "価格の表にない"})
+                        continue
+                    if bk.held(code):
+                        steps.append({**st_, "result": "保有中"})
                         continue
                     sh = position_at(P, va60, t - 1, j).get("shares", 0)
                     if sh < LOT:
                         bk.n["unaffordable"] += 1
+                        steps.append({**st_, "result": "100 株が予算を超える（建玉の計算で 0 株）"})
                         continue
                     if np.isfinite(P.raw_open[t, j]) and spent + sh * P.raw_open[t, j] > budget:
+                        steps.append({**st_, "result": "窓の予算を超える", "shares": sh})
                         continue
-                    if bk.buy(P, ci, t, code, sh, tag=x["ym"]):
+                    res_ = _try_buy(bk, P, ci, t, code, sh, tag=x["ym"])
+                    steps.append({**st_, "result": res_, "shares": sh, "open": float(P.raw_open[t, j]) if np.isfinite(P.raw_open[t, j]) else None})
+                    if res_ == "買った":
                         got += 1
                         spent += sh * P.raw_open[t, j]
                         div_exits.setdefault(x["L"], []).append(code)
                 d_log.append({"rights_month": x["ym"], "entry": str(P.dates[t].date()), "candidates": len(cand), "bought": got})
+                trace["dividend"].append({"rights_month": x["ym"], "entry": str(P.dates[t].date()),
+                                          "planned_sell": str(P.dates[min(x["L"], len(P.dates) - 1)].date()) if x["L"] is not None else None,
+                                          "budget_yen": _yen(budget), "candidates": len(cand), "bought": got, "steps": steps})
         for code in div_exits.pop(t, []):
             if not books["dividend"].sell(P, ci, t, code):
                 pending_sells[("dividend", code)] = None
@@ -318,6 +352,8 @@ def run(P, root: Path, trial: bool = False, start: str = START, upto: int | None
         res[k] = {"equity": _yen(eq[-1]), "return": round(float(eq[-1] / CAPITAL - 1), 4), "cost_yen": b.cost, **b.n,
                   "cash_share_mean": round(float(np.mean(cs / eq)), 3), "open_positions": len(b.lots), "windows": windows(P, b, T)}
     res["topix"] = {"equity": _yen(topix["equity"][-1]), "return": round(float(topix["equity"][-1] / CAPITAL - 1), 4), "cost_yen": _yen(CAPITAL * TOPIX_ONE_WAY * 2)}
+    trace["machine"].sort(key=lambda m: m["decision"])                            # 「記録なし」の窓は予定の時点で、買いの窓は約定の時点で足すので、日付の順に並べ直す
+    out["trace"] = trace
     out.update({"days": T - t0 + 1, "personas": res, "machine_log": m_log[-12:], "dividend_log": d_log,
                 "ai_decisions": {"counted": len(dec["use"]), "late": dec["late"], "invalid": dec["invalid"]},
                 "note": f"運用の成立の確認。腕の評価ではない。{MIN_N} 件未満の区分は、結論を出さない"})
@@ -378,6 +414,36 @@ def ai_state(root: Path, trial: bool = False, start: str = START) -> dict:
     return {"cash": int(cash), "holdings": {c: s for c, s in hold.items() if s > 0}}
 
 
+def _qty(step: dict, prices: bool) -> str:
+    if "shares" not in step:
+        return ""
+    return f"（{step['shares']} 株" + (f"、始値 {step['open']}" if prices and step.get("open") is not None else "") + "）"
+
+
+def trace_markdown(trace: dict, prices: bool = False) -> str:
+    """機械・配当の判断の経過（人が読める形）。規則で決まるので「思考」ではなく、経過の記録。"""
+    L = ["# 機械（SEL-C1）・配当（S2）の判断の経過", "", "規則で決まる売買の、経過の記録（毎回、台帳と価格から計算し直す）。" + ("" if prices else "価格は書かない（規則 1。価格つきは data/jquants/results/paper/trace.json）。"), "", "## 機械（SEL-C1）", ""]
+    for m in trace.get("machine", []):
+        L.append(f"### 判断日 {m['decision']}" + (f" → 実行 {m['exec']}" if m.get("exec") else "") + f"（使った順位の記録: {m.get('selection_asof') or 'なし'}、買った {m['bought']} 銘柄）")
+        if m.get("note"):
+            L.append(f"- {m['note']}")
+        for s_ in m.get("steps", []):
+            L.append(f"- {s_['rank']} 位 {s_['code']}: {s_['result']}" + _qty(s_, prices))
+        L.append("")
+    L += ["## 配当（S2）", "", "候補は、予想配当利回りの高い順（利回りの値は、書かない）。", ""]
+    for d in trace.get("dividend", []):
+        head = f"### 権利月 {d['rights_month']}"
+        if d.get("entry"):
+            head += f"、買いの日 {d['entry']}、売りの予定 {d.get('planned_sell')}、窓の予算 {d.get('budget_yen', 0):,} 円"
+        L.append(head + f"（候補 {d.get('candidates', 0)}、買った {d['bought']}）")
+        if d.get("note"):
+            L.append(f"- {d['note']}")
+        for s_ in d.get("steps", []):
+            L.append(f"- {s_['code']}: {s_['result']}" + _qty(s_, prices))
+        L.append("")
+    return "\n".join(L)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["summary"])
@@ -391,4 +457,9 @@ if __name__ == "__main__":
     d = Path(a.root) / "results" / ("paper_trial" if a.trial else "paper")
     d.mkdir(parents=True, exist_ok=True)
     (d / "summary.json").write_text(json.dumps(r, ensure_ascii=False, indent=1, default=float), encoding="utf-8")
+    tr = r.get("trace") or {"machine": [], "dividend": []}
+    (d / "trace.json").write_text(json.dumps(tr, ensure_ascii=False, indent=1, default=float), encoding="utf-8")
+    ld = ROOT / "work" / "paper_logs" / ("trial" if a.trial else "")
+    ld.mkdir(parents=True, exist_ok=True)
+    (ld / "trace.md").write_text(trace_markdown(tr), encoding="utf-8")                 # data/ の外（Claude Code からも読める）。価格は書かない
     print(json.dumps(r, ensure_ascii=False, indent=1, default=float))
