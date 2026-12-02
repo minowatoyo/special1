@@ -53,9 +53,11 @@ def report_paths(root: Path, codes: list, asof: str) -> dict:
     return {c: root / "results" / "deep" / f"{c}_{asof}.json" for c in codes}
 
 
-def build_prompt(asof: str, md_files: list, holdings: dict, cash: int) -> str:
+def build_prompt(asof: str, md_files: list, holdings: dict, cash: int, first_exec: str | None = None) -> str:
     hold = "なし" if not holdings else "、".join(f"{c}: {s} 株" for c, s in sorted(holdings.items()))
     files = "\n".join(str(p) for p in md_files)
+    exec_line = (f"実行は、{first_exec} の始値か、それより後の日（日付は、あなたが選ぶ。{first_exec} より前の日は選べない）。" if first_exec
+                 else "実行は、基準日の翌営業日の始値か、それより後の日（日付は、あなたが選ぶ）。")
     return f"""あなたは、日本株のペーパートレード（紙の上の売買。実際の注文はしない）の「AI 裁量」の人格として、判断を出す。応答は日本語。
 
 ## 使ってよいもの
@@ -68,7 +70,7 @@ def build_prompt(asof: str, md_files: list, holdings: dict, cash: int) -> str:
 - 今の保有: {hold}。保有銘柄は、売る（全部または一部）か、持ち続ける（見送り）かを決める。
 - 1 銘柄は、取得額で {MAX_POSITION_YEN:,} 円まで（資金の 10%）。損失の予算は、1 銘柄で資金の 1% まで（レポートの「建玉の計算」の株数が、上限を示す。超えた行は、機械が無効にして、理由つきで台帳に記録する）。
 - レポートの判定が「回避」または「買えない（0 株）」の銘柄は、買えない（見送りにする）。
-- 実行は、基準日の翌営業日の始値か、それより後の日（日付は、あなたが選ぶ）。
+- {exec_line}
 - 検証済みの買い材料（S2・順位予測の上位）が、ほとんどの銘柄で「なし」であることも、判断の材料に含めてよい。買う場合の根拠は、あなたの判断として、理由に書く。
 
 ## 出力（これだけ。前置き・後書きなし）
@@ -78,6 +80,34 @@ def build_prompt(asof: str, md_files: list, holdings: dict, cash: int) -> str:
 - 「売り」は、保有銘柄だけ。株数は、保有株数以下。
 - 形が守れない場合は、守れない理由を、reason に書く。
 """
+
+
+WORK_DIR = ROOT / "work" / "paper_inputs"       # data/ の外（.gitignore）。サブエージェントが読める場所（Read(./data/**) は拒否のまま）
+
+
+def stage_inputs(md_files: list, work_dir: Path) -> list:
+    """レポート（.md。集計だけの文書）を work_dir/deep/ にコピーし、コピー先のパスのリストを返す。生の表・台帳は、コピーしない（.md 以外は拒む）。"""
+    dst = work_dir / "deep"
+    dst.mkdir(parents=True, exist_ok=True)
+    out = []
+    for p in md_files:
+        p = Path(p)
+        if p.suffix != ".md":
+            raise ValueError(f".md 以外はコピーしない: {p.name}")
+        q = dst / p.name
+        q.write_bytes(p.read_bytes())
+        out.append(q.resolve())
+    return out
+
+
+def cleanup_inputs(work_dir: Path) -> bool:
+    """work_dir（work/paper_inputs/<基準日>）を消す。それ以外の場所は、消さない。"""
+    import shutil
+    wd = Path(work_dir).resolve()
+    if wd.parent.name != "paper_inputs" or not wd.exists():
+        return False
+    shutil.rmtree(wd)
+    return True
 
 
 def parse_output(text: str) -> tuple:
@@ -192,6 +222,9 @@ if __name__ == "__main__":
     ap.add_argument("cmd", choices=["prompt", "record"])
     ap.add_argument("--root", default="data/jquants")
     ap.add_argument("--trial", action="store_true")
+    ap.add_argument("--first-exec", default=None, help="prompt: 実行できる最初の日 YYYY-MM-DD（指示文に書く。省略なら従来の文）")
+    ap.add_argument("--stage", action="store_true", help="prompt: レポート（.md）と指示文を work/paper_inputs/<基準日>/ にコピーする（サブエージェントが data/ を読めないため）。台帳に paper_input_staged を足す")
+    ap.add_argument("--cleanup", action="store_true", help="record: 記録のあと、work/paper_inputs/<基準日>/ を消す")
     ap.add_argument("--output", default=None, help="record: Opus 5.5 の出力を保存したファイル")
     ap.add_argument("--model", default=MODEL)
     ap.add_argument("--report-seconds", type=float, default=None)
@@ -217,8 +250,21 @@ if __name__ == "__main__":
             sys.exit(f"レポートがない: {miss}")
         out = root / "results" / ("paper_trial" if a.trial else "paper") / f"prompt_{dr['asof']}.txt"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(build_prompt(dr["asof"], md, st["holdings"], st["cash"]), encoding="utf-8")
-        print(json.dumps({"prompt": str(out), "reports": len(md), "cash": st["cash"], "holdings": st["holdings"], "allowed_tools": list(ALLOWED_TOOLS)}, ensure_ascii=False))
+        text = build_prompt(dr["asof"], md, st["holdings"], st["cash"], a.first_exec)
+        out.write_text(text, encoding="utf-8")
+        info = {"prompt": str(out), "reports": len(md), "cash": st["cash"], "holdings": st["holdings"], "allowed_tools": list(ALLOWED_TOOLS)}
+        if a.stage:
+            wd = WORK_DIR / dr["asof"]
+            staged = stage_inputs(md, wd)
+            stext = build_prompt(dr["asof"], staged, st["holdings"], st["cash"], a.first_exec)
+            (wd / "prompt.txt").write_text(stext, encoding="utf-8")
+            AppendOnlyLedger(ledger_path(root, a.trial)).append_event("paper_input_staged", {
+                "asof": dr["asof"], "first_exec": a.first_exec, "n_reports": len(md), "work_dir": wd.relative_to(ROOT).as_posix(),
+                "prompt_sha256_original": sha256_file(out), "prompt_sha256_staged": sha256_file(wd / "prompt.txt"),      # ファイルのバイト列のハッシュ（Windows では改行が CRLF になる）
+               
+                "report_sha256": {p.name: sha256_file(p) for p in md}, "staged_sha256": {p.name: sha256_file(p) for p in staged}})
+            info.update(staged_prompt=str(wd / "prompt.txt"), suggested_output=str(wd / "output.json"))
+        print(json.dumps(info, ensure_ascii=False))
     else:
         if not a.output:
             sys.exit("--output が必要")
@@ -229,4 +275,7 @@ if __name__ == "__main__":
             cost = {"report_seconds_total": a.report_seconds if a.report_seconds is not None else t.get("reports_total_s"), "report_seconds_max": t.get("reports_max_s"),
                     "prepare_seconds": t.get("prepare_s"), "opus_seconds": a.opus_seconds, "input_tokens": a.input_tokens, "output_tokens": a.output_tokens,
                     "total_tokens": a.total_tokens, "call_path": a.path, "effort": a.effort or "default", "tools": a.tools, "yen": a.yen, "unit_price": a.unit_price}
-        print(json.dumps(record(root, Path(a.output), a.model, a.trial, st["holdings"], st["cash"], cost), ensure_ascii=False, indent=1))
+        res = record(root, Path(a.output), a.model, a.trial, st["holdings"], st["cash"], cost)
+        if a.cleanup:
+            res["cleanup"] = cleanup_inputs(WORK_DIR / res["asof"])
+        print(json.dumps(res, ensure_ascii=False, indent=1))

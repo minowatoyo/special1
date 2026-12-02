@@ -18,3 +18,6 @@ tools/tradingview_mcp/vendor/
 
 # Claude Code の個人の設定（許可の規則）
 .claude/settings.local.json
+
+# AI 裁量の入力の作業用コピー（集計だけの文書。記録のあとに消す）
+work/paper_inputs/
