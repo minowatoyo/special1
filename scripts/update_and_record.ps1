@@ -1,6 +1,6 @@
 # Update forward records (run about once a month, or more often).
 #   powershell -ExecutionPolicy Bypass -File scripts\update_and_record.ps1
-# Steps: 1. fetch new J-Quants data (already-fetched days are skipped by the checkpoint)  2. build processed tables
+# Steps: 1. fetch new J-Quants data (already-fetched days are skipped by the checkpoint)  2. build processed tables (skipped when nothing new was fetched)
 #        3. record forward predictions  4. score and summarize.
 # This file is ASCII only on purpose (Windows PowerShell 5.1 misreads UTF-8 without BOM).
 # The API key is asked each time (hidden, never written to a file). Never paste it in chat.
@@ -23,7 +23,7 @@ function Run($cmd) {
 }
 Run "git pull"
 Run "python scripts/jquants/backfill.py --execute"
-Run "python scripts/jquants/build_processed.py"
+Run "python scripts/jquants/build_processed.py --if-changed"
 Run "python scripts/w5/forward.py record"
 Run "python scripts/w5/forward_s2.py record"
 Run "python scripts/w5/forward_events.py record"

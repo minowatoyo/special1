@@ -1,6 +1,7 @@
 """data/jquants/raw の応答を、加工後テーブル（Parquet）にまとめる。生データは変更しない。
 
-使い方: python scripts/jquants/build_processed.py [--root data/jquants]
+使い方: python scripts/jquants/build_processed.py [--root data/jquants] [--if-changed]
+--if-changed: 取得のチェックポイントと加工のコードが、前回の加工のときと同じで、出力がそろっていれば、加工を飛ばす（docs/w5_protocol.md「更新スクリプトの無駄の削減」）。
 出力は件数・列数・ハッシュだけ（中身は表示しない）。
 """
 from __future__ import annotations
@@ -60,6 +61,31 @@ def rows_of(root: Path, slug: str):
                 yield f, v
 
 
+STAMP = "_built_from.json"
+REQUIRED_OUTPUTS = ("prices_daily.parquet", "quality_flags.parquet", "topix_daily.parquet", "_build_report.json")
+
+
+def source_signature(root: Path) -> str:
+    """取得のチェックポイント（完了した取得の一覧）と、加工のコード（このファイルと schema.py）のハッシュ。新しい取得もコードの変更もなければ、同じ値。"""
+    h = hashlib.sha256()
+    cp = root / "_meta" / "checkpoint.jsonl"
+    h.update(cp.read_bytes() if cp.exists() else b"no-checkpoint")
+    for f in (Path(__file__), Path(schema.__file__)):
+        h.update(f.read_bytes())
+    return h.hexdigest()
+
+
+def should_skip(root: Path) -> bool:
+    out = root / "processed"
+    stamp = out / STAMP
+    if not stamp.exists() or not all((out / n).exists() for n in REQUIRED_OUTPUTS):
+        return False
+    try:
+        return json.loads(stamp.read_text(encoding="utf-8")).get("signature") == source_signature(root)
+    except ValueError:
+        return False
+
+
 def main(root: Path) -> dict:
     out = root / "processed"
     out.mkdir(parents=True, exist_ok=True)
@@ -110,10 +136,16 @@ def main(root: Path) -> dict:
         save(name, pd.DataFrame(columns=cols))
     rep["excluded_date_mismatch_rows"] = dict(EXCLUDED)
     (out / "_build_report.json").write_text(json.dumps(rep, ensure_ascii=False, indent=1), encoding="utf-8")
+    (out / STAMP).write_text(json.dumps({"signature": source_signature(root)}), encoding="utf-8")        # 全部できたあとにだけ書く（途中で止めたら、次は必ず作り直す）
     return rep
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default="data/jquants")
-    print(json.dumps(main(Path(ap.parse_args().root)), ensure_ascii=False, indent=1))
+    ap.add_argument("--if-changed", action="store_true", help="新しい取得もコードの変更もなければ、加工を飛ばす")
+    a = ap.parse_args()
+    if a.if_changed and should_skip(Path(a.root)):
+        print(json.dumps({"skipped": True, "reason": "取得のチェックポイントも加工のコードも、前回の加工のときと同じ"}, ensure_ascii=False))
+    else:
+        print(json.dumps(main(Path(a.root)), ensure_ascii=False, indent=1))
