@@ -348,6 +348,7 @@ def one_pass(root: Path, uni: dict, tv_fn=tv, ai_fn=None, prompt_file: Path | No
             led.append_event("lens_shadow", {"key": ll.key_of(pk), "symbol": pk.get("symbol"), "packet_time": pk.get("time"), "model": sh["model"], "primary_model": uni["model"],
                                              "decision": sd, "confidence": (ssig or {}).get("confidence"), "primary_decision": pd,
                                              "primary_confidence": (sig or {}).get("confidence"), "agree": (pd == sd) if pd and sd else None,
+                                             "agree_trade": ((pd in ("LONG", "SHORT")) == (sd in ("LONG", "SHORT"))) if pd and sd else None,   # 売買するか（LONG・SHORT か、それ以外か）の一致。WAIT と SKIP の違いは、数えない
                                              "parsed": ssig is not None, "effort": uni.get("effort") or "default", **suse})
         if sig is None:
             out["ai_failed"] += 1

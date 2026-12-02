@@ -164,10 +164,33 @@ def test_shadow_runs_on_deterministic_sample_and_is_recorded_separately(tmp_path
     sh = [x["payload"] for x in rows if x["type"] == "lens_shadow"]
     keys = [x["payload"]["key"] for x in rows if x["type"] == "lens_cost"]
     assert r["signals"] == 40 and r["shadow_calls"] == len(sh) == len(seen) == sum(la.shadow_pick(k, 5) for k in keys) and 0 < len(sh) < 40
-    assert all(s["model"] == "claude-fable-5-2" and s["primary_model"] == "claude-opus-5-5" and s["decision"] == "WAIT" and s["primary_decision"] == "LONG" and s["agree"] is False for s in sh)
+    assert all(s["model"] == "claude-fable-5-2" and s["primary_model"] == "claude-opus-5-5" and s["decision"] == "WAIT" and s["primary_decision"] == "LONG" and s["agree"] is False and s["agree_trade"] is False for s in sh)
     assert all("computed" in p for p in seen)                                                       # 並走にも、本番と同じ computed つきのパケット
     assert all(x["payload"]["model"] == "claude-opus-5-5" for x in rows if x["type"] == "lens_signal")   # 意見の記録は、本番のモデルだけ
     assert la.shadow_pick("abc", 5) == la.shadow_pick("abc", 5)
     uni2 = {k: v for k, v in uni.items() if k != "shadow"}
     r2 = la.one_pass(tmp_path / "jq2", uni2, tv_fn=fake_tv, ai_fn=prim, extreme_fn=lambda s: None, shadow_fn=shadow)
     assert r2["shadow_calls"] == 0                                                                  # 一覧に shadow がなければ、並走しない
+
+
+def test_agree_trade_ignores_wait_vs_skip(tmp_path):
+    root = tmp_path / "jq"
+    uni = {"symbols": [f"TSE_DLY:{9200 + i}" for i in range(30)], "timeframe": "15", "model": "m1", "ai_on": ["LONG_SETUP"], "computed": True, "shadow": {"model": "m2", "every": 1}}
+    cur = {}
+
+    def fake_tv(*a):
+        if a[0] == "symbol":
+            cur["s"] = a[1]
+            return {"success": True}
+        if a[0] == "timeframe":
+            return {"success": True}
+        full = {"schema": "ai-agent-lens/v1", "symbol": cur["s"], "timeframe": "15", "time": "2026-12-02T01:15:00Z", "event": "LONG_SETUP", "candle": {"close": 2480},
+                "trade": {"side": "LONG", "entry": 2480.0, "stop": 2457.5, "target_1": 2514.0, "target_2": 2548.0}}
+        return {"success": True, "studies": [{"name": "AI Agent Lens", "labels": [{"text": json.dumps(full)}]}]}
+
+    la.one_pass(root, uni, tv_fn=fake_tv, ai_fn=lambda p: ({"decision": "SKIP", "confidence": 0}, {}), extreme_fn=lambda s: None, shadow_fn=lambda p: ({"decision": "WAIT", "confidence": 0}, {}))
+    sh = [x["payload"] for x in AppendOnlyLedger(root / "ledger" / "lens.jsonl")._rows() if x["type"] == "lens_shadow"]
+    assert len(sh) == 30 and all(s["agree"] is False and s["agree_trade"] is True for s in sh)               # SKIP と WAIT は、判断の文字は違うが、売買しない点で一致
+    la.one_pass(tmp_path / "jq2", uni, tv_fn=fake_tv, ai_fn=lambda p: ({"decision": "LONG", "confidence": 30}, {}), extreme_fn=lambda s: None, shadow_fn=lambda p: ({"decision": "WAIT", "confidence": 0}, {}))
+    sh2 = [x["payload"] for x in AppendOnlyLedger(tmp_path / "jq2" / "ledger" / "lens.jsonl")._rows() if x["type"] == "lens_shadow"]
+    assert all(s["agree_trade"] is False for s in sh2)                                                      # LONG と WAIT は、売買するかどうかが違う

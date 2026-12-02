@@ -1,0 +1,11 @@
+{
+  "_note": "提案（未適用）。REVIEW.md の 3b（2026-12-02）。Lens の Pine を載せるときだけ、利用者が .claude/settings.local.json に反映する。載せ終えたら外す。chart_manage_indicator は、未決のため含めない。",
+  "temporary_allow_and_remove_from_deny": [
+    "mcp__tradingview__pine_set_source",
+    "mcp__tradingview__pine_save",
+    "mcp__tradingview__pine_compile",
+    "mcp__tradingview__pine_smart_compile",
+    "mcp__tradingview__pine_get_errors"
+  ],
+  "keep_denied": "上記以外の deny は、claude_settings_proposal.json のまま（ui_*・alert_*・draw_*・layout_*・chart_manage_indicator・indicator_* など）"
+}

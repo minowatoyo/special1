@@ -42,6 +42,7 @@
 6. 利用者のタスク: `update_and_record.ps1 -AskKey` の最後までの結果の確認（`forward.py score` 以降）、`margin_interest` の期間の確認、EDINET のキーの取得。
 7. 未了の技術的な課題: 予測モデル側の FIX-09 の (2)(3)（標本内残差の過小評価、リッジ罰則のパネル検証）。
 8. 小さな未了: `watchlist.py score` をベータ調整後に直すか（`drop_watch.py` の採点は、調整済み）／`watchlist.py add` が ETF を受け付ける（深掘りレポートは、対象外）／大幅下落の定義の「下落前 21 日」などの閾値は、固定済み（結果に合わせて変えない）。
+9. **Lens の 15 分足の自動記録は、保留（2026-12-02）**: TradingView の無料アカウントでは、日本株は遅延版（`TSE_DLY`）で、15 分足に切り替えられない（利用者が確認。サブスクが要る）。台帳 `lens.jsonl` は、`lens_universe` 3 行のまま、パケット 0 件（`run` は始めていない）。サブスクを決めたら、(1) `launch_tv.ps1` で起動 (2) Pine を載せ、「Show packet preview on chart」をオン、15 分足 (3) `lens_auto.py run --once` → `run`。それまで、プロンプト v4・Opus 5.5 本番・Fable 5 件に 1 件の並走・`agree_trade` は、そのまま固定。TradingView MCP の例外（`REVIEW.md` の 3b）は、載せ終えたら外す（`.claude/settings.json` から Pine の 5 つの許可を戻す）。
 
 ## 6. 注意（過去に見つかった欠陥と、その扱い）
 - **関門が「回避条件なし」でも、`red_flag` が真になっていた**（`startswith("回避")` が、「回避条件なし」にも一致）→ `is_avoid` で修正（2026-11-17）。台帳の watchlist seq 6〜10 に、誤った `red_flag=True` が残る（追記専用）。これらは premise_failed で、層別の集計から外れている。
